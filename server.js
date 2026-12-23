@@ -8,8 +8,30 @@ const fs = require('fs');
 
 const app = express();
 const PORT = process.env.PORT || 4002;
-const BCV_API_URL = process.env.BCV_API_URL || 'http://localhost:3003/api/v1/tipo-cambio';
-const DEFAULT_MODEL = process.env.DEFAULT_GEMINI_MODEL || 'gemini-3.6-flash';
+const BCV_API_URL = process.env.BCV_API_URL || 'https://api-exchange-two.vercel.app/api/v1/tipo-cambio';
+const DEFAULT_MODEL = process.env.DEFAULT_GEMINI_MODEL || 'gemini-3.5-flash-lite';
+
+// Lista blanca de modelos Gemini permitidos (evita inyección de ruta y abuso de modelos costosos)
+const ALLOWED_GEMINI_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-3.6-flash',
+  'gemini-3.7-flash',
+  'gemini-3.5-flash',
+  'gemini-2.5-flash',
+  'gemini-flash-latest',
+  'gemini-3.1-flash-lite'
+];
+
+function sanitizeModel(requested) {
+  if (typeof requested === 'string' && ALLOWED_GEMINI_MODELS.includes(requested.trim())) {
+    return requested.trim();
+  }
+  return ALLOWED_GEMINI_MODELS.includes(DEFAULT_MODEL) ? DEFAULT_MODEL : 'gemini-3.5-flash-lite';
+}
+
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 
 // Configuración de Multer (Almacenamiento en Memoria para procesamiento rápido)
 const upload = multer({
@@ -17,8 +39,91 @@ const upload = multer({
   limits: { fileSize: 15 * 1024 * 1024 } // 15MB límite
 });
 
-// Middlewares
-app.use(cors());
+// Headers de seguridad HTTP
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
+
+// CORS restringido a orígenes oficiales de KlippVE + apps nativas sin Origin + desarrollo local
+const ALLOWED_ORIGINS = [
+  'https://klipp.lat',
+  'https://www.klipp.lat',
+  'https://backend-klipp-ia.vercel.app',
+  'https://api-exchange-two.vercel.app',
+  'http://localhost:3000',
+  'http://localhost:3003',
+  'http://localhost:4002',
+  'http://localhost:8081',
+  'http://localhost:19006'
+];
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    if (
+      ALLOWED_ORIGINS.includes(origin) ||
+      origin.startsWith('http://localhost:') ||
+      origin.startsWith('http://127.0.0.1:') ||
+      origin.startsWith('http://192.168.')
+    ) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origen no permitido por política CORS de Klipp IA.'));
+  },
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-App-Client', 'X-Gemini-Api-Key', 'X-Requested-With']
+}));
+
+// Rate limiter en memoria por IP para proteger cuota de Gemini contra abuso
+const aiRateStore = new Map();
+const AI_WINDOW_MS = 15 * 60 * 1000;
+const AI_MAX_REQ_PER_WINDOW = 60;
+
+function aiRateLimiter(req, res, next) {
+  const clientIp = req.ip || req.headers['x-forwarded-for'] || 'unknown';
+  const now = Date.now();
+  let entry = aiRateStore.get(clientIp);
+  if (!entry || now - entry.start > AI_WINDOW_MS) {
+    entry = { count: 0, start: now };
+    aiRateStore.set(clientIp, entry);
+  }
+  entry.count += 1;
+  if (entry.count > AI_MAX_REQ_PER_WINDOW) {
+    return res.status(429).json({
+      success: false,
+      error: 'TooManyRequests',
+      message: 'Has superado el límite temporal de consultas a Klipp IA. Intenta en unos minutos.'
+    });
+  }
+  // Limpieza oportunista para evitar crecimiento en memoria
+  if (aiRateStore.size > 2000) {
+    for (const [k, v] of aiRateStore.entries()) {
+      if (now - v.start > AI_WINDOW_MS) aiRateStore.delete(k);
+    }
+  }
+  next();
+}
+
+// Exigir cliente oficial KlippVE o Bearer token en endpoints de IA
+function requireKlippClient(req, res, next) {
+  const isOfficialApp = req.headers['x-app-client'] === 'expo-dolar-app';
+  const hasBearer = typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ');
+  const origin = req.headers.origin || '';
+  const isTrustedWeb = ALLOWED_ORIGINS.includes(origin) || origin.startsWith('http://localhost:');
+
+  if (isOfficialApp || hasBearer || isTrustedWeb) {
+    return next();
+  }
+  return res.status(403).json({
+    success: false,
+    error: 'Forbidden',
+    message: 'Acceso restringido a clientes autorizados de KlippVE.'
+  });
+}
+
 app.use(express.json({ limit: '20mb' }));
 app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 
@@ -46,7 +151,10 @@ async function fetchLatestExchangeRate() {
   }
 
   try {
-    const response = await axios.get(BCV_API_URL, { timeout: 3500 });
+    const response = await axios.get(BCV_API_URL, {
+      timeout: 3500,
+      headers: { 'X-App-Client': 'expo-dolar-app' }
+    });
     if (response.data && response.data.success && response.data.prices) {
       cachedRate = {
         usd: Number(response.data.prices.usd_bs) || cachedRate.usd,
@@ -104,7 +212,7 @@ async function fetchLatestExchangeRate() {
  * Función para llamar a Gemini con visión multimodal
  */
 async function callGeminiVision({ apiKey, model, imageBase64, mimeType, exchangeRate, mode }) {
-  const chosenModel = model || DEFAULT_MODEL;
+  const chosenModel = sanitizeModel(model);
   const key = apiKey || process.env.GEMINI_API_KEY;
 
   if (!key) {
@@ -239,6 +347,75 @@ INSTRUCCIONES CLAVE:
   throw lastError || new Error('No se pudo procesar la imagen con ninguno de los modelos de Gemini.');
 }
 
+/**
+ * Proxy multimodal genérico (texto, imagen o audio) usando GEMINI_API_KEY en el servidor
+ * Permite que la app móvil no incruste ninguna API key en el binario
+ */
+async function callGeminiStructured({ apiKey, model, prompt, inlineData, temperature = 0.1 }) {
+  const chosenModel = sanitizeModel(model);
+  const key = (apiKey && typeof apiKey === 'string' && apiKey.trim().length > 10)
+    ? apiKey.trim()
+    : process.env.GEMINI_API_KEY;
+
+  if (!key) {
+    throw new Error('Gemini API Key no configurada en el servidor.');
+  }
+
+  const modelsToTry = [chosenModel];
+  for (const fallback of ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.6-flash', 'gemini-2.5-flash', 'gemini-flash-latest']) {
+    if (!modelsToTry.includes(fallback)) modelsToTry.push(fallback);
+  }
+
+  const parts = [{ text: prompt }];
+  if (inlineData && inlineData.data) {
+    parts.push({
+      inlineData: {
+        mimeType: inlineData.mimeType || 'image/jpeg',
+        data: inlineData.data
+      }
+    });
+  }
+
+  const payload = {
+    contents: [{ role: 'user', parts }],
+    generationConfig: {
+      temperature: typeof temperature === 'number' ? temperature : 0.1,
+      responseMimeType: 'application/json'
+    }
+  };
+
+  let lastError = null;
+  for (const currentModel of modelsToTry) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${currentModel}:generateContent?key=${key}`;
+    try {
+      const response = await axios.post(endpoint, payload, {
+        headers: { 'Content-Type': 'application/json' },
+        timeout: 22000
+      });
+      const textResponse = response.data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!textResponse) throw new Error('Respuesta vacía de Gemini.');
+
+      let cleaned = textResponse.trim();
+      if (cleaned.startsWith('```json')) {
+        cleaned = cleaned.replace(/^```json\s*/i, '').replace(/```$/g, '').trim();
+      } else if (cleaned.startsWith('```')) {
+        cleaned = cleaned.replace(/^```\s*/, '').replace(/```$/g, '').trim();
+      }
+      const parsed = JSON.parse(cleaned);
+      return { data: parsed, modelUsed: currentModel };
+    } catch (err) {
+      lastError = err;
+      const errMsg = err.response?.data?.error?.message || err.message;
+      if (err.response?.data?.error?.code === 400 && String(errMsg).includes('API_KEY_INVALID')) {
+        throw new Error('Google Gemini Error: API Key no válida.');
+      }
+    }
+  }
+
+  const errMsg = lastError?.response?.data?.error?.message || lastError?.message || 'No se pudo completar la consulta de IA.';
+  throw new Error(errMsg);
+}
+
 // ==========================================
 // ENDPOINTS DE LA API
 // ==========================================
@@ -315,7 +492,7 @@ app.get('/api/health', (req, res) => {
 });
 
 // 3. Procesamiento y conversión de imagen con Gemini
-app.post('/api/convert-image', upload.single('image'), async (req, res) => {
+app.post('/api/convert-image', aiRateLimiter, requireKlippClient, upload.single('image'), async (req, res) => {
   try {
     let imageBase64 = '';
     let mimeType = 'image/jpeg';
@@ -382,6 +559,51 @@ app.post('/api/convert-image', upload.single('image'), async (req, res) => {
       success: false,
       error: 'GeminiProcessingError',
       message: error.message || 'Error procesando la imagen con Gemini'
+    });
+  }
+});
+
+// 4. Proxy seguro multimodal de Klipp IA (escáner de precios, comprobantes, voz y audio)
+app.post('/api/ai/generate', aiRateLimiter, requireKlippClient, async (req, res) => {
+  try {
+    const { prompt, inlineData, model, temperature } = req.body || {};
+
+    if (!prompt || typeof prompt !== 'string' || prompt.trim().length < 5) {
+      return res.status(400).json({
+        success: false,
+        error: 'BadRequest',
+        message: 'Se requiere un prompt válido para procesar la solicitud de IA.'
+      });
+    }
+
+    if (prompt.length > 12000) {
+      return res.status(400).json({
+        success: false,
+        error: 'PayloadTooLarge',
+        message: 'El prompt excede la longitud permitida.'
+      });
+    }
+
+    const userApiKey = req.headers['x-gemini-api-key'] || undefined;
+    const { data, modelUsed } = await callGeminiStructured({
+      apiKey: userApiKey,
+      model,
+      prompt,
+      inlineData,
+      temperature
+    });
+
+    return res.json({
+      success: true,
+      data,
+      modelUsed
+    });
+  } catch (error) {
+    console.error('❌ Error en /api/ai/generate:', error.message);
+    return res.status(502).json({
+      success: false,
+      error: 'AiProcessingError',
+      message: error.message || 'Error al procesar la solicitud con Klipp IA.'
     });
   }
 });
